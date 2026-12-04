@@ -50,6 +50,7 @@ button:disabled{opacity:.4}
 #board{background:var(--panel);border:2px solid var(--line);border-radius:14px;padding:10px;display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden}
 #board h3{margin:0;font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--mute)}
 .gm{font-weight:800;font-size:15px}
+.gr{display:flex;gap:18px}
 .lb{display:flex;align-items:center;gap:8px;padding:8px;border-radius:10px;background:#fff;border:2px solid var(--line)}
 .lb.act{border-color:var(--sel);background:var(--gold)}
 .lb .rk{font-weight:800;width:18px;color:var(--mute)}
@@ -70,6 +71,13 @@ button:disabled{opacity:.4}
 #status{flex:1;min-width:0;text-align:right}
 #status .rolls{font-weight:800;font-size:18px;color:#fff}
 #status .tip{color:#aac3da;font-size:14px}
+#status .low{color:#ffb347;font-weight:800;font-size:14px;margin-bottom:4px}
+#status .pz{background:transparent;border:1.5px solid #c9972a;border-radius:10px;color:#f5d878;font-family:'Cinzel',serif;font-weight:700;font-size:12px;letter-spacing:2px;padding:5px 12px;min-height:0;margin-bottom:5px}
+.pzrow{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:7px 4px;border-bottom:1px solid rgba(245,216,120,.3);font-size:18px;color:#fff;text-align:left}
+.pzrow .pb{font-weight:800;color:#f5d878}
+.pzrow .pb.lo{color:#ffb347}
+#ov .card.win .pzbtns{display:flex;gap:14px;justify-content:center;margin-top:16px;flex-wrap:wrap}
+#ov .card.win .pzbtns button{font-size:16px;padding:10px 22px}
 #status button.cf{font-size:18px;min-height:52px;background:#1d7a47;margin-right:6px}
 #status button.cx{background:#fff;color:var(--bad);border:2px solid var(--bad);min-height:52px;padding:6px 14px}
 #sections{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:8px;min-height:0}
@@ -157,7 +165,7 @@ button:disabled{opacity:.4}
 <div id="screen-setup" class="screen on">
  <div class="card">
   <h1>Bazinco!</h1>
-  <p class="sub">Table Mode · v0.27</p>
+  <p class="sub">Table Mode · v0.29</p>
   <div class="box" id="resume" style="display:none;margin-bottom:12px"></div>
   <div class="cols">
    <div class="box">
@@ -202,7 +210,6 @@ button:disabled{opacity:.4}
   </div>
 </div>
 
-<div id="bazfx"><div class="bt">BAZINCO!</div><div class="bp">+25 points</div></div>
 <div id="bazfx"><div class="bt">BAZINCO!</div><div class="bp">+25 points</div></div>
 <div id="ov"></div>
 <div id="toast"></div>
@@ -313,7 +320,7 @@ function renderSetup(){
   $('dconn').textContent='Connect GoDice ('+nc+' / '+NDICE+')';
   $('dconn').disabled=slots.length>=NDICE&&nc===slots.length;
   const ch=$('dchips');ch.innerHTML='';
-  for(let i=0;i<NDICE;i++){const s=slots[i];const d=document.createElement('div');d.className='chip'+(s&&s.connected?' on':'');d.innerHTML='Die '+(i+1)+'<br>'+(s&&s.battery!=null?s.battery+'%':'–')+'<br><b style="font-size:22px">'+(s&&s.value?s.value:'–')+'</b>';ch.appendChild(d);}
+  for(let i=0;i<NDICE;i++){const s=slots[i];const d=document.createElement('div');d.className='chip'+(s&&s.connected?' on':'');d.innerHTML='Die '+(i+1)+(s&&s.colour!=null&&COLOURS[s.colour]?' · '+COLOURS[s.colour]:'')+'<br>'+(s&&s.battery!=null?s.battery+'%':'–')+'<br><b style="font-size:22px">'+(s&&s.value?s.value:'–')+'</b>';ch.appendChild(d);}
   const ok=setupPlayers.length>=1&&nc===NDICE;
   $('start').disabled=!ok;
   $('startmsg').textContent=ok?'':(setupPlayers.length<1?'Add at least one player. ':'')+(nc<NDICE?'Connect all five dice.':'');
@@ -335,14 +342,49 @@ $('start').onclick=function(){
   }else S=newGame(setupPlayers,setupGames);
   phase='play';wakeOn();
   clearTurn();show('screen-game');renderGame();saveGame();
+  askBatteries();clearInterval(battTimer);battTimer=setInterval(function(){if(phase==='play')askBatteries();},180000);
 };
 
 /* ---------- dice connection ---------- */
+/* ---------- pause: check batteries, charge dice ---------- */
+let pauseOpen=false;
+function renderPause(){
+  const ov=$('ov');
+  const rows=slots.map((s,i)=>'<div class="pzrow"><span>'+esc(dieName(i))+(s.connected?'':' (disconnected)')+'</span><span class="pb'+(s.battery!=null&&s.battery<=LOW_BATT?' lo':'')+'">'+(s.battery!=null?s.battery+'%':'–')+'</span></div>').join('');
+  ov.innerHTML='<div class="card win"><h1>Paused</h1><div>'+rows+'</div><div class="tip" style="color:#aac3da;margin-top:10px;font-size:14px">Low battery is '+LOW_BATT+'% or lower.</div><div class="pzbtns"><button id="pzback">Back to game</button><button class="alt" id="pzcharge">Charge dice</button></div></div>';
+  ov.classList.add('on');ov.classList.remove('end');
+  $('pzback').onclick=closePause;
+  $('pzcharge').onclick=pauseToCharge;
+}
+function openPause(){
+  if(phase!=='play'||!S||pauseOpen)return;
+  pauseOpen=true;clearTimeout(endTimer);
+  askBatteries();renderPause();
+}
+function closePause(){pauseOpen=false;const ov=$('ov');ov.classList.remove('on');renderGame();}
+function pauseToCharge(){
+  pauseOpen=false;$('ov').classList.remove('on');
+  saveGame();
+  slots.forEach(function(s){try{s.die.onDisconnectButtonClick();}catch(e){}});
+  slots.length=0;
+  saved=loadSaved();
+  if(!saved){S=null;phase='setup';show('screen-setup');renderSetup();return;}
+  resumeMode=true;setupPlayers=saved.players.map(p=>p.name);setupGames=saved.games;
+  phase='setup';
+  show('screen-setup');renderSetup();
+  toast('Charge the dice, then connect five dice and press Continue game',4200);
+}
 function warnBar(){
   const off=slots.map((s,i)=>s.connected?null:'Die '+(i+1)).filter(Boolean);
   const w=$('warn');
   if(off.length){w.textContent=off.join(', ')+' disconnected. Trying to reconnect…';w.classList.add('on');}else w.classList.remove('on');
 }
+const COLOURS=['Black','Red','Green','Blue','Yellow','Orange'];
+const LOW_BATT=20;
+function dieName(i){const s=slots[i];return(s&&s.colour!=null&&COLOURS[s.colour])?COLOURS[s.colour]+' die':'Die '+(i+1);}
+function lowDice(){return slots.map((s,i)=>(s.connected&&s.battery!=null&&s.battery<=LOW_BATT)?dieName(i)+' '+s.battery+'%':null).filter(Boolean);}
+function askBatteries(){slots.forEach((s,i)=>{if(s.connected)setTimeout(function(){try{s.die.getBatteryLevel();}catch(e){}},i*350);});}
+let battTimer=null;
 function slotOf(die){return slots.find(s=>s.die===die);}
 function wire(die){
   die.onRollStart=function(id){
@@ -356,7 +398,8 @@ function wire(die){
   die.onFakeStable=function(id,value){gotRest(die,value,true);};
   die.onMoveStable=function(id,value){gotRest(die,value,true);};
   die.onTiltStable=function(id,xyz,value){gotRest(die,value,false);};
-  die.onBatteryLevel=function(id,level){const s=slotOf(die);if(s){s.battery=level;if(phase==='setup')renderSetup();}};
+  die.onBatteryLevel=function(id,level){const s=slotOf(die);if(s){s.battery=level;if(phase==='setup')renderSetup();else if(phase==='play'&&S&&!S.sel)renderHeader();if(pauseOpen)renderPause();}};
+  die.onDiceColor=function(id,c){const s=slotOf(die);if(s){s.colour=c;if(phase==='setup')renderSetup();}};
   die.onDiceDisconnected=function(id){
     const s=slotOf(die);if(!s)return;
     s.connected=false;s.rolling=false;warnBar();if(phase==='setup')renderSetup();maybeFinish();
@@ -369,6 +412,7 @@ function wire(die){
     const s={die:inst,id:id,connected:true,rolling:false,rolledThisBatch:false,value:0,battery:null,qt:0};
     slots.push(s);
     try{inst.getBatteryLevel();}catch(e){}
+    try{setTimeout(function(){inst.getDiceColor();},400);}catch(e){}
     led(slots.length-1,d=>d.pulseLed(1,40,10,[0,200,70]));   // one short green flash on connect
     renderSetup();
   };
@@ -544,7 +588,8 @@ function renderGame(){renderBoard();renderHeader();renderSections();renderGrand(
 
 function renderBoard(){
   const b=$('board');
-  let h='<h3>Game</h3><div class="gm">'+(S.cur+1)+' of '+S.games+'</div><h3 style="margin-top:6px">Leaderboard</h3>';
+  const rnd=Math.min(ALLCATS.length,ALLCATS.filter(id=>S.players[S.turn].sc[S.cur][id]!==undefined).length+1);
+  let h='<div class="gr"><div><h3>Game</h3><div class="gm">'+(S.cur+1)+' of '+S.games+'</div></div><div><h3>Round</h3><div class="gm">'+rnd+' of '+ALLCATS.length+'</div></div></div><h3 style="margin-top:6px">Leaderboard</h3>';
   standings().forEach((r,k)=>{h+='<div class="lb'+(r.i===S.turn?' act':'')+'"><span class="rk">'+(k+1)+'</span><span class="nm">'+esc(r.p.name)+'</span><span class="tt">'+r.t+'</span></div>';});
   b.innerHTML=h;
 }
@@ -565,7 +610,9 @@ function renderHeader(){
     const tip=S.rolls===0?'Roll all five dice':(S.rolls<ROLLS?'Leave dice to keep them, roll the rest, or choose a category':'Last roll done. Choose a category');
     st='<div class="rolls">'+(S.rolls===0?'Ready to roll':'Roll '+S.rolls+' of '+ROLLS)+'</div><div class="tip">'+tip+'</div>';
   }
+  if(!S.sel){const lo=lowDice();st=(lo.length?'<div class="low">Low battery: '+esc(lo.join(', '))+'</div>':'')+'<button class="pz" id="pzb">PAUSE</button>'+st;}
   $('hdr').innerHTML='<div class="ttl">BAZINCO!</div><div class="turn"><div class="who"><span class="yt">It\'s your turn</span><span class="pn">'+esc(p.name)+'</span></div><div id="dicerow">'+d+'</div><div id="status">'+st+'</div></div>';
+  const pzb=$('pzb');if(pzb)pzb.onclick=openPause;
   const cf=$('cfb');if(cf)cf.onclick=confirmCat;
   const cx=$('cxb');if(cx)cx.onclick=function(){S.sel=null;renderGame();};
 }
