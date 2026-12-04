@@ -721,7 +721,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
       <button class="lobby-back" id="btn-solo-back">← BACK</button>
     </div>
   </div>
-  <div class="version-tag">v 6.39 Cobalt · Play again layout</div>
+  <div class="version-tag">v 6.40 Cobalt · Chance on jumbotron</div>
 </div>
 
 <!-- JUMBOTRON v6.3 — Room code in header left, BAZINCO! centred, two-col spotlight -->
@@ -1877,10 +1877,8 @@ function jmbRenderSpotlight(pid,player,safeName){
   // Lower
   const lHdr=document.createElement('div');lHdr.className='j-cat-section';lHdr.textContent='Lower';grid.appendChild(lHdr);
   let lSum=0;
-  // Lower cats except Chance — Bazinco row goes between the cats and Chance
-  const JMB_LOWER_EXCL_CHANCE=JMB_LOWER.filter(c=>c.id!=='chance');
-  const JMB_CHANCE=JMB_LOWER.find(c=>c.id==='chance');
-  JMB_LOWER_EXCL_CHANCE.forEach(cat=>{
+  // Lower cats in order (Chance sits next to Large Straight), Bazinco row spans both columns at the end
+  JMB_LOWER.forEach(cat=>{
     const raw=cs[cat.id];const banked=(raw!==undefined&&raw!==null);const val=banked?Number(raw):null;
     if(banked)lSum+=val;
     const row=document.createElement('div');row.className='j-cat-row '+(banked?'cat-scored':'cat-pending');
@@ -1896,14 +1894,6 @@ function jmbRenderSpotlight(pid,player,safeName){
   bazRow.style.gridColumn='1/-1';// span full width in the 2-col grid
   bazRow.innerHTML=`<div class="j-cat-name" style="color:${bazVal>0?'var(--gold2)':'inherit'}">${bazVal>0?`Bazinco (x${bazHits})`:'Bazinco!'} ⚡</div><div class="j-cat-val${bazVal===0?' zero':''}">${bazVal>0?bazVal:'—'}</div>`;
   grid.appendChild(bazRow);
-  // Chance row last
-  if(JMB_CHANCE){
-    const raw=cs[JMB_CHANCE.id];const banked=(raw!==undefined&&raw!==null);const val=banked?Number(raw):null;
-    if(banked)lSum+=val;
-    const row=document.createElement('div');row.className='j-cat-row '+(banked?'cat-scored':'cat-pending');
-    row.innerHTML=`<div class="j-cat-name">${JMB_CHANCE.name}</div><div class="j-cat-val${banked&&val===0?' zero':''}">${banked?val:'—'}</div>`;
-    grid.appendChild(row);
-  }
   el.appendChild(grid);
   // Fix 3: Running total goes to the FIXED footer — never covered by scrolling content
   const runTotal=uSum+lSum+(bonusEarned?BazRules.UPPER_BONUS:0)+bazVal;
