@@ -20,13 +20,13 @@ async function roomCreate(name,deviceId){
   let code,snap;
   do{code=mkCode();snap=await get(ref(db,`${RP}/${code}`));}while(snap.exists());
   const pid=push(ref(db,`${RP}/${code}/players`)).key;
-  await set(ref(db,`${RP}/${code}`),{host:pid,status:'waiting',activePid:null,roundNum:1,turnOrder:{},createdAt:Date.now(),players:{[pid]:{name,finalScore:null,scores:{},ts:Date.now(),deviceId:deviceId||null}}});
+  await set(ref(db,`${RP}/${code}`),{host:pid,status:'waiting',activePid:null,roundNum:1,turnOrder:{},seriesLen:1,gameNum:1,createdAt:Date.now(),players:{[pid]:{name,finalScore:null,scores:{},ts:Date.now(),deviceId:deviceId||null}}});
   return{code,playerId:pid};
 }
 async function roomCreateEmpty(){
   let code,snap;
   do{code=mkCode();snap=await get(ref(db,`${RP}/${code}`));}while(snap.exists());
-  await set(ref(db,`${RP}/${code}`),{host:null,status:'waiting',activePid:null,roundNum:1,turnOrder:{},createdAt:Date.now(),players:{}});
+  await set(ref(db,`${RP}/${code}`),{host:null,status:'waiting',activePid:null,roundNum:1,turnOrder:{},seriesLen:1,gameNum:1,createdAt:Date.now(),players:{}});
   return{code};
 }
 async function roomJoin(code,name,deviceId){
@@ -55,12 +55,22 @@ async function roomStart(code){
   const snap=await get(ref(db,`${RP}/${code}`));if(!snap.exists())return;
   const sorted=Object.entries(snap.val().players||{}).sort((a,b)=>a[1].ts-b[1].ts).map(([p])=>p);
   const turnOrder={};sorted.forEach((pid,i)=>{turnOrder[String(i)]=pid;});
+  const gtReset={};sorted.forEach(pid=>{gtReset[`players/${pid}/gameTotals`]=null;});
   await update(ref(db,`${RP}/${code}`),{
-    status:'playing',activePid:sorted[0],roundNum:1,turnOrder,
+    ...gtReset,
+    status:'playing',activePid:sorted[0],roundNum:1,gameNum:1,turnOrder,
     diceState:{pid:sorted[0],dice:[0,0,0,0,0],held:[false,false,false,false,false],rollsLeft:3,ts:Date.now()}
   });
 }
-async function roomBankScore(code,pid,catScores){
+function bzTotalOf(cs){
+  cs=(cs&&typeof cs==='object')?cs:{};
+  const U=['ones','twos','threes','fours','fives','sixes'],L=['threeKind','fourKind','fullHouse','smStraight','lgStraight','chance'];
+  const u=U.reduce((t,id)=>t+Number(cs[id]??0),0),l=L.reduce((t,id)=>t+Number(cs[id]??0),0);
+  return u+l+BazRules.upperBonus(u)+Number(cs['bazinco_pts']||0);
+}
+async function roomBankScore(code,pid,catScores,gn){
+  // A delayed call that belongs to an earlier game of a series must never touch the new game.
+  if(gn!==undefined){const s0=await get(ref(db,`${RP}/${code}/gameNum`));if((s0.exists()?s0.val():1)!==gn)return;}
   // Save this player's scores
   await update(ref(db,`${RP}/${code}/players/${pid}`),{scores:catScores});
 
@@ -87,7 +97,12 @@ async function roomBankScore(code,pid,catScores){
   // said someone genuinely wasn't finished yet, silently freezing that player out with
   // whatever they'd saved so far. Correctness now comes from real data, not a tally.
   if(order.every(isPlayerDone)){
-    await update(ref(db,`${RP}/${code}`),{status:'done',activePid:null,finishedAt:Date.now()});
+    // Game over. Store every player's total for this game, then either wait between games
+    // (more games to play in the series) or finish the whole series.
+    const gameNum=Math.max(1,Number(room.gameNum)||1),seriesLen=Math.max(1,Number(room.seriesLen)||1);
+    const gt={};
+    Object.keys(players).forEach(p=>{gt[`players/${p}/gameTotals/g${gameNum}`]=bzTotalOf(catsFor(p));});
+    await update(ref(db,`${RP}/${code}`),{...gt,status:(gameNum<seriesLen?'between':'done'),activePid:null,finishedAt:Date.now()});
     return;
   }
 
@@ -105,7 +120,27 @@ async function roomBankScore(code,pid,catScores){
     diceState:{pid:nextPid,dice:[0,0,0,0,0],held:[false,false,false,false,false],rollsLeft:3,ts:Date.now()}
   });
 }
-async function roomSaveFinalScore(code,pid,finalScore,catScores){await update(ref(db,`${RP}/${code}/players/${pid}`),{finalScore,scores:catScores});}
+async function roomSaveFinalScore(code,pid,finalScore,catScores,gn){
+  if(gn!==undefined){try{const s0=await get(ref(db,`${RP}/${code}/gameNum`));if((s0.exists()?s0.val():1)!==gn)return;}catch(e){}}
+  await update(ref(db,`${RP}/${code}/players/${pid}`),{finalScore,scores:catScores});
+}
+async function roomSetSeries(code,n){try{n=[1,3,6].includes(Number(n))?Number(n):1;await update(ref(db,`${RP}/${code}`),{seriesLen:n});}catch(e){}}
+// Next game of a series (host presses START GAME n+1 on the between-games card): scorecards wiped, same turn order, status back to 'playing'.
+async function roomNextGame(code){
+  try{
+    const snap=await get(ref(db,`${RP}/${code}`));if(!snap.exists())return;
+    const room=snap.val();if(room.status!=='between')return;
+    const players=room.players||{};
+    const raw=room.turnOrder||{};
+    let order=Object.keys(raw).sort((a,b)=>Number(a)-Number(b)).map(k=>raw[k]).filter(p=>players[p]);
+    if(!order.length)order=Object.entries(players).sort((a,b)=>a[1].ts-b[1].ts).map(([p])=>p);
+    if(!order.length)return;
+    const turnOrder={};order.forEach((p,i)=>{turnOrder[String(i)]=p;});
+    const resets={};Object.keys(players).forEach(pid=>{resets[`players/${pid}/scores`]={};resets[`players/${pid}/finalScore`]=null;});
+    await update(ref(db,`${RP}/${code}`),{...resets,status:'playing',gameNum:(Number(room.gameNum)||1)+1,activePid:order[0],roundNum:1,turnOrder,finishedAt:null,
+      diceState:{pid:order[0],dice:[0,0,0,0,0],held:[false,false,false,false,false],rollsLeft:3,ts:Date.now()}});
+  }catch(e){console.error('roomNextGame error:',e);}
+}
 async function roomBroadcastDice(code,pid,dice,held,rollsLeft){try{await set(ref(db,`${RP}/${code}/diceState`),{pid,dice,held,rollsLeft,ts:Date.now()});}catch(e){}}
 async function roomLeave(code,pid){try{await remove(ref(db,`${RP}/${code}/players/${pid}`));}catch(e){}}
 async function roomRestart(code){
@@ -122,10 +157,11 @@ async function roomRestart(code){
     sorted.forEach(pid=>{
       playerResets[`players/${pid}/scores`]={};
       playerResets[`players/${pid}/finalScore`]=null;
+      playerResets[`players/${pid}/gameTotals`]=null;
     });
     await update(ref(db,`${RP}/${code}`),{
       ...playerResets,
-      status:'playing',activePid:sorted[0],roundNum:1,turnOrder,finishedAt:null,
+      status:'playing',activePid:sorted[0],roundNum:1,gameNum:1,turnOrder,finishedAt:null,
       diceState:{pid:sorted[0],dice:[0,0,0,0,0],held:[false,false,false,false,false],rollsLeft:3,ts:Date.now()}
     });
   }catch(e){console.error('roomRestart error:',e);}
@@ -137,8 +173,8 @@ async function roomReturnToLobby(code){
     const snap=await get(ref(db,`${RP}/${code}`));if(!snap.exists())return;
     const players=snap.val().players||{};
     const resets={};
-    Object.keys(players).forEach(pid=>{resets[`players/${pid}/scores`]={};resets[`players/${pid}/finalScore`]=null;});
-    await update(ref(db,`${RP}/${code}`),{...resets,status:'waiting',activePid:null,roundNum:1,finishedAt:null,diceState:null});
+    Object.keys(players).forEach(pid=>{resets[`players/${pid}/scores`]={};resets[`players/${pid}/finalScore`]=null;resets[`players/${pid}/gameTotals`]=null;});
+    await update(ref(db,`${RP}/${code}`),{...resets,status:'waiting',activePid:null,roundNum:1,gameNum:1,finishedAt:null,diceState:null});
   }catch(e){console.error('roomReturnToLobby error:',e);}
 }
 async function roomCleanup(code){try{await remove(ref(db,`${RP}/${code}`));}catch(e){}}
@@ -155,7 +191,7 @@ function roomListen(code,cb){
   });
 }
 window.CloudScores={cloudAddScore,cloudWatchScores};
-window.CloudRoom={roomCreate,roomCreateEmpty,roomJoin,roomKick,roomClearBans,roomClearPlayers,roomStart,roomBankScore,roomSaveFinalScore,roomBroadcastDice,roomCleanup,roomListen,roomLeave,roomRestart,roomReturnToLobby,roomPeek};
+window.CloudRoom={roomCreate,roomCreateEmpty,roomJoin,roomKick,roomClearBans,roomClearPlayers,roomStart,roomBankScore,roomSaveFinalScore,roomBroadcastDice,roomCleanup,roomListen,roomLeave,roomRestart,roomReturnToLobby,roomSetSeries,roomNextGame,roomPeek};
 // This module script is always deferred by the spec, so it can finish AFTER the plain
 // <script> below it even though it appears earlier in the file — anything in that script
 // that needs CloudRoom at page-load time (not just inside a later click handler) has to
@@ -634,6 +670,28 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
 .j-stat{text-align:center;}
 .j-stat-label{font-size:8px;letter-spacing:3px;text-transform:uppercase;color:var(--muted);}
 .j-stat-val{font-family:'Cinzel',serif;font-size:14px;font-weight:700;color:var(--text2);margin-top:1px;}
+
+/* --- Game series (1 / 3 / 6) selector + jumbotron cards --- */
+.series-row{display:flex;align-items:center;justify-content:center;gap:8px;margin:0 0 10px;}
+.series-lab{font-family:'Cinzel',serif;font-size:11px;font-weight:700;letter-spacing:2px;color:var(--gold3);margin-right:4px;}
+.series-btn{min-width:46px;padding:7px 14px;border-radius:10px;border:1.5px solid rgba(245,216,120,.5);background:transparent;color:var(--text2);font-family:'Nunito',sans-serif;font-weight:800;font-size:15px;cursor:pointer;}
+.series-btn.on{background:linear-gradient(160deg,var(--gold3),var(--gold));color:#1a1000;border-color:var(--gold2);}
+#wr-series-row{margin-bottom:16px;}
+.series-note{font-size:12px;color:var(--text2);text-align:center;letter-spacing:1px;margin:6px 0 2px;}
+#jmb-ov{display:none;position:absolute;inset:0;z-index:60;align-items:center;justify-content:center;background:rgba(4,12,40,.62);}
+#jmb-ov.on{display:flex;}
+#jmb-ov.end{background:rgba(1,4,12,.9);}
+.jmb-card{min-width:min(620px,88%);max-width:88%;max-height:90%;overflow-y:auto;background:linear-gradient(180deg,#14336b,#0a1f4a);border:3px solid var(--gold2);border-radius:20px;padding:clamp(12px,3vh,28px) clamp(20px,4vw,48px);text-align:center;box-shadow:0 0 60px rgba(245,216,120,.35);}
+.jmb-card h1{font-family:'Cinzel',serif;font-size:clamp(26px,6vh,48px);font-weight:900;letter-spacing:4px;color:var(--gold3);margin:0 0 clamp(6px,1.5vh,14px);}
+.jmb-csub{font-size:clamp(12px,2vh,16px);color:var(--text2);letter-spacing:2px;margin-bottom:clamp(4px,1vh,10px);}
+.jmb-crow{display:flex;align-items:center;gap:16px;padding:clamp(3px,.9vh,9px) 6px;border-bottom:1px solid rgba(245,216,120,.3);font-size:clamp(16px,3.4vh,28px);color:#fff;text-align:left;}
+.jmb-crow .n{flex:1;}
+.jmb-crow .g{font-size:clamp(11px,1.9vh,16px);color:var(--text2);letter-spacing:1px;}
+.jmb-crow .t{font-weight:900;color:var(--gold3);min-width:90px;text-align:right;}
+.jmb-cbtns{display:flex;gap:14px;justify-content:center;margin-top:clamp(10px,2.5vh,22px);flex-wrap:wrap;}
+.jmb-cbtns button{width:auto;padding:10px 26px;font-size:15px;}
+.jmb-cwait{margin-top:clamp(10px,2.5vh,20px);font-size:15px;color:var(--text2);letter-spacing:2px;}
+.jmb-particle{z-index:80;}
 </style>
 </head>
 <body>
@@ -700,6 +758,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
         <div class="qr-wrap" id="create-qr-wrap" style="display:none">
           <img id="create-qr-img" alt="QR code to join this room">
         </div>
+        <div class="series-row" id="tv-series-row" style="display:none"><span class="series-lab">GAMES</span><button class="series-btn on" data-n="1">1</button><button class="series-btn" data-n="3">3</button><button class="series-btn" data-n="6">6</button></div>
         <button class="btn-primary" id="btn-tv-host-start" style="width:100%;display:none" disabled>🎲 START GAME</button>
         <button class="lobby-back" id="btn-tv-host-close" style="display:none">✕ CANCEL ROOM</button>
       </div>
@@ -721,7 +780,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
       <button class="lobby-back" id="btn-solo-back">← BACK</button>
     </div>
   </div>
-  <div class="version-tag">v 6.40 Cobalt · Chance on jumbotron</div>
+  <div class="version-tag">v 6.41 Cobalt · Game series</div>
 </div>
 
 <!-- JUMBOTRON v6.3 — Room code in header left, BAZINCO! centred, two-col spotlight -->
@@ -740,7 +799,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
   </div>
   <!-- Left column: Standings only -->
   <div class="jl">
-    <div class="jl-section-label">🏆 Live Standings · Round <span id="jmb-stat-round">—</span></div>
+    <div class="jl-section-label">🏆 Live Standings<br><span id="jmb-lbl-game"></span>Round <span id="jmb-stat-round">—</span></div>
     <div class="jl-standings" id="jmb-standings"></div>
   </div>
   <!-- Center: Dice Arena -->
@@ -786,6 +845,8 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
     <div class="j-stat"><div class="j-stat-label">Round</div><div class="j-stat-val" id="jmb-stat-round-footer">—</div></div>
     <div class="j-stat"><div class="j-stat-label">Leading Score</div><div class="j-stat-val" id="jmb-stat-top">—</div></div>
   </div>
+  <!-- Between-games / series-winner card (navy + gold, like Table Mode) -->
+  <div id="jmb-ov"><div class="jmb-card" id="jmb-card"></div></div>
   <!-- Bazinco jackpot overlay (shown via triggerJumbotronBazinco) -->
   <div id="jmb-bazinco-overlay">
     <div class="jmb-baz-text">BAZINCO!</div>
@@ -812,7 +873,9 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
   </div>
   <div class="player-list"><div class="player-list-title">Players at the Table</div><div id="player-list-items"></div></div>
   <div class="waiting-status" id="waiting-main-status">Waiting<span class="waiting-dots"></span></div>
+  <div class="series-note" id="wr-series-note" style="display:none"></div>
   <div id="host-start-wrap" style="width:100%;max-width:480px;margin:0 auto;display:none">
+    <div class="series-row" id="wr-series-row"><span class="series-lab">GAMES</span><button class="series-btn on" data-n="1">1</button><button class="series-btn" data-n="3">3</button><button class="series-btn" data-n="6">6</button></div>
     <button class="btn-primary" id="btn-start-game" style="width:100%">🎲 START GAME</button>
     <div style="font-size:11px;color:var(--muted);text-align:center;margin-top:8px;letter-spacing:1px">Min. 2 players required</div>
   </div>
@@ -930,11 +993,11 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
 <!-- END SCREEN — Post-game lobby -->
 <div id="screen-end" class="screen">
   <div class="end-icon">🏆</div>
-  <div class="end-title">FINAL RESULTS</div>
+  <div class="end-title" id="end-title">FINAL RESULTS</div>
   <div class="end-player-label" id="end-name">Player</div>
   <!-- Grand leaderboard — populated by showEnd(ranked) -->
   <div class="end-leaderboard-box" id="end-leaderboard-box">
-    <div class="end-lb-header">🏆 FINAL STANDINGS</div>
+    <div class="end-lb-header" id="end-lb-head">🏆 FINAL STANDINGS</div>
   </div>
   <!-- Personal breakdown -->
   <div class="end-section-label">Your Scorecard</div>
@@ -1174,7 +1237,7 @@ function selectCat(id){
   // Always bank immediately — including on the final category. This used to only run
   // in the "not done yet" branch, meaning a player's own last pick was never saved here
   // at all, relying entirely on showEnd()'s delayed (400ms+800ms) fallback save instead.
-  if(roomCode&&roomPlayerId&&window.CloudRoom)window.CloudRoom.roomBankScore(roomCode,roomPlayerId,{...scores,bazinco_pts:bazPts});
+  if(roomCode&&roomPlayerId&&window.CloudRoom)window.CloudRoom.roomBankScore(roomCode,roomPlayerId,{...scores,bazinco_pts:bazPts},roomMeta.game);
   if(done){setTimeout(showEnd,400);}
   else{document.getElementById('screen-game').scrollTo({top:0,behavior:'smooth'});}
 }
@@ -1184,10 +1247,13 @@ function selectCat(id){
 function showEnd(ranked){
   const final=grandTotal();
   document.getElementById('end-name').textContent=playerName;
+  const mp=!!roomCode&&roomMeta.len>1;
+  const gnow=roomMeta.game;
+  document.getElementById('end-title').textContent=mp?(roomMeta.status==='done'?'SERIES RESULTS':'GAME '+gnow+' OF '+roomMeta.len+(roomMeta.status==='between'?' DONE':'')):'FINAL RESULTS';
 
   // ── Leaderboard box ──
   const lb=document.getElementById('end-leaderboard-box');
-  lb.innerHTML='<div class="end-lb-header">🏆 FINAL STANDINGS</div>';
+  lb.innerHTML='<div class="end-lb-header" id="end-lb-head">'+(mp&&roomMeta.status!=='done'?'🏆 SERIES STANDINGS':'🏆 FINAL STANDINGS')+'</div>';
   const medals=['🥇','🥈','🥉'];
   if(ranked&&ranked.length>0){
     ranked.forEach((r,i)=>{
@@ -1222,7 +1288,7 @@ function showEnd(ranked){
   // Final score row — highlighted at bottom of breakdown
   const totalRow=document.createElement('div');
   totalRow.className='bd-row total-row';
-  totalRow.innerHTML=`<span>YOUR FINAL SCORE</span><span class="bv">${final}</span>`;
+  totalRow.innerHTML=`<span>${mp?'YOUR GAME '+gnow+' SCORE':'YOUR FINAL SCORE'}</span><span class="bv">${final}</span>`;
   bd.appendChild(totalRow);
 
   showScreen('screen-end');
@@ -1231,7 +1297,8 @@ function showEnd(ranked){
   // Set btn-again state based on host role
   const againBtn=document.getElementById('btn-again');
   if(roomCode){
-    if(roomIsHost){againBtn.textContent='🎲 RESTART MATCH';againBtn.disabled=false;}
+    if(roomIsHost&&roomMeta.status==='between'){againBtn.textContent='▶ START GAME '+(gnow+1);againBtn.disabled=false;againBtn.style.opacity='';}
+    else if(roomIsHost){againBtn.textContent=mp?'🎲 NEW SERIES':'🎲 RESTART MATCH';againBtn.disabled=false;againBtn.style.opacity='';}
     else{againBtn.textContent='⏳ WAITING FOR HOST...';againBtn.disabled=true;againBtn.style.opacity='0.5';}
   } else {
     againBtn.textContent='PLAY AGAIN';againBtn.disabled=false;againBtn.style.opacity='';
@@ -1241,8 +1308,8 @@ function showEnd(ranked){
     sbAddScore(playerName,final);
     if(roomCode&&roomPlayerId&&window.CloudRoom){
       setTimeout(()=>{
-        window.CloudRoom.roomSaveFinalScore(roomCode,roomPlayerId,final,{...scores,bazinco_pts:bazPts});
-        window.CloudRoom.roomBankScore(roomCode,roomPlayerId,{...scores,bazinco_pts:bazPts});
+        window.CloudRoom.roomSaveFinalScore(roomCode,roomPlayerId,final,{...scores,bazinco_pts:bazPts},gnow);
+        window.CloudRoom.roomBankScore(roomCode,roomPlayerId,{...scores,bazinco_pts:bazPts},gnow);
       },800);
     }
   }
@@ -1274,6 +1341,18 @@ function closeScoreboard(){document.getElementById('screen-scoreboard').classLis
 
 // MULTIPLAYER
 let roomCode=null,roomPlayerId=null,roomIsHost=false,roomActivePid=null,roomUnsub=null,roomPrevStatus=null;
+// Series info mirrored from the room (len = games in the series, game = the one being played, status = room status)
+let roomMeta={len:1,game:1,status:null};
+function bzSeries(room){return{len:Math.max(1,Number(room&&room.seriesLen)||1),game:Math.max(1,Number(room&&room.gameNum)||1)};}
+function bzGameTotal(p,room,n){
+  // Total of game n for player p: stored total once the game is over, the live score while it is being played
+  const s=bzSeries(room),gt=(p&&p.gameTotals&&typeof p.gameTotals==='object')?p.gameTotals:{};
+  if(n<s.game||(n===s.game&&room.status!=='playing'&&room.status!=='waiting')){const v=gt['g'+n];return v!==undefined?Number(v):(n===s.game?jmbRunScore(p):0);}
+  if(n===s.game)return jmbRunScore(p);
+  return 0;
+}
+function bzGameList(p,room){const s=bzSeries(room),a=[];for(let n=1;n<=s.game;n++)a.push(bzGameTotal(p,room,n));return a;}
+function bzSeriesTotal(p,room){return bzGameList(p,room).reduce((t,v)=>t+v,0);}
 
 // WAKE LOCK — keeps the screen from dimming/locking during an active game or while the
 // TV/tablet is showing the Jumbotron. Best-effort: the Screen Wake Lock API isn't
@@ -1309,11 +1388,7 @@ function saveSession(obj){try{localStorage.setItem('bazinco_session',JSON.string
 function clearSession(){try{localStorage.removeItem('bazinco_session');}catch(e){}}
 function rankPlayers(room){
   const allPlayers=room.players||{};
-  const U=['ones','twos','threes','fours','fives','sixes'];
-  const L=['threeKind','fourKind','fullHouse','smStraight','lgStraight','chance'];
-  function calcScore(p){const cs=(p&&p.scores&&typeof p.scores==='object')?p.scores:{};const u=U.reduce((t,id)=>t+Number(cs[id]??0),0);const l=L.reduce((t,id)=>t+Number(cs[id]??0),0);return u+l+BazRules.upperBonus(u)+Number(cs['bazinco_pts']||0);}
-  function pName(pid,p){return(p&&p.name&&p.name.trim())||'Player';}
-  return Object.entries(allPlayers).map(([pid,p])=>({name:pName(pid,p),score:calcScore(p),isMe:pid===roomPlayerId})).sort((a,b)=>b.score-a.score);
+  return Object.entries(allPlayers).map(([pid,p])=>({name:(p&&p.name&&p.name.trim())||'Player',score:bzSeriesTotal(p,room),isMe:pid===roomPlayerId})).sort((a,b)=>b.score-a.score);
 }
 async function tryResumeSession(){
   if(pendingRoomCode)return; // a fresh QR-join link takes priority over an old saved session
@@ -1324,7 +1399,7 @@ async function tryResumeSession(){
   if(!room){clearSession();return;}
   if(sess.role==='tv'){
     tvRoomCode=sess.roomCode;
-    if(room.status==='playing'||room.status==='done'){tvEnterJumbotronDisplay();}
+    if(room.status==='playing'||room.status==='done'||room.status==='between'){tvEnterJumbotronDisplay();}
     else{tvRoomCode=null;clearSession();}
     return;
   }
@@ -1332,13 +1407,18 @@ async function tryResumeSession(){
     const myPlayer=(room.players||{})[sess.playerId];
     if(!myPlayer){clearSession();return;}
     roomCode=sess.roomCode;roomPlayerId=sess.playerId;roomIsHost=!!sess.isHost;
-    if(room.status==='done'){
+    if(room.status==='done'||room.status==='between'){
+      roomMeta={...bzSeries(room),status:room.status};
+      // rebuild this player's own scorecard so the end screen is not blank after a reload
+      const sv=(myPlayer.scores&&typeof myPlayer.scores==='object')?{...myPlayer.scores}:{};
+      initGame();scores={...sv};delete scores.bazinco_pts;bazPts=Number(sv.bazinco_pts||0);hasSavedScore=true;
       showEnd(rankPlayers(room));
-      roomPrevStatus='done';
+      roomPrevStatus=room.status;
       roomUnsub=window.CloudRoom.roomListen(roomCode,onRoomUpdate);
       return;
     }
     if(room.status==='playing'){
+      roomMeta={...bzSeries(room),status:'playing'};
       // Rebuild the scorecard from what's already saved in Firebase before showing the
       // game screen — initGame() always starts from a blank scorecard, so without this
       // a resumed player would look like they'd lost every category they'd banked.
@@ -1444,7 +1524,7 @@ async function tvHostStart(){
   saveSession({role:'tv',roomCode:tvRoomCode});
   document.getElementById('create-qr-img').src=qrImgSrc(tvRoomCode,140);
   document.getElementById('create-qr-wrap').style.display='flex';
-  document.getElementById('btn-tv-host-start').style.display='block';
+  document.getElementById('btn-tv-host-start').style.display='block';document.getElementById('tv-series-row').style.display='flex';
   document.getElementById('btn-tv-host-close').style.display='flex';
   if(tvUnsub){tvUnsub();tvUnsub=null;}
   tvUnsub=window.CloudRoom.roomListen(tvRoomCode,tvOnRoomUpdate);
@@ -1457,11 +1537,18 @@ function tvPlayAgain(){
   Audio.uiTick();Haptics.tick();
   if(jmbUnsub){jmbUnsub();jmbUnsub=null;}
   document.getElementById('screen-jumbotron').classList.remove('active');
+  jmbHideCard();
   showCredits(async()=>{
     await window.CloudRoom.roomReturnToLobby(tvRoomCode);
     tvBackToLobby();
     tvAgainBusy=false;
   });
+}
+let tvNextBusy=false;
+async function tvNextGame(){
+  if(tvNextBusy||!tvRoomCode||!window.CloudRoom)return;
+  tvNextBusy=true;Audio.uiTick();Haptics.tick();
+  try{await window.CloudRoom.roomNextGame(tvRoomCode);}finally{setTimeout(()=>{tvNextBusy=false;},1500);}
 }
 function tvBackToLobby(){
   jmbPrevStatus=null;jmbPrevRollTs=null;jmbPrevActivePid=null;
@@ -1470,7 +1557,7 @@ function tvBackToLobby(){
   showScreen('screen-name');
   document.getElementById('btn-create-room').style.display='none';
   document.getElementById('create-qr-wrap').style.display='flex';
-  document.getElementById('btn-tv-host-start').style.display='block';
+  document.getElementById('btn-tv-host-start').style.display='block';document.getElementById('tv-series-row').style.display='flex';
   document.getElementById('btn-tv-host-close').style.display='flex';
   if(tvUnsub){tvUnsub();tvUnsub=null;}
   tvUnsub=window.CloudRoom.roomListen(tvRoomCode,tvOnRoomUpdate);
@@ -1498,6 +1585,7 @@ function tvOnRoomUpdate(room){
     div.appendChild(kickBtn);
     listEl.appendChild(div);
   });
+  applySeriesUI(bzSeries(room).len);
   const startBtn=document.getElementById('btn-tv-host-start');
   const ok=entries.length>=2;
   startBtn.disabled=!ok;startBtn.style.opacity=ok?'1':'0.4';
@@ -1519,10 +1607,20 @@ async function tvHostClose(){
   releaseWakeLock();
   document.getElementById('btn-create-room').style.display='block';
   document.getElementById('create-qr-wrap').style.display='none';
-  document.getElementById('btn-tv-host-start').style.display='none';
+  document.getElementById('btn-tv-host-start').style.display='none';document.getElementById('tv-series-row').style.display='none';
   document.getElementById('btn-tv-host-close').style.display='none';
   document.getElementById('tv-host-player-list').innerHTML='';
 }
+function applySeriesUI(n){
+  document.querySelectorAll('.series-btn').forEach(b=>b.classList.toggle('on',Number(b.dataset.n)===n));
+  const note=document.getElementById('wr-series-note');
+  if(note){note.textContent=n>1?'Series: '+n+' games · highest total wins':'Single game';note.style.display=(roomCode&&!roomIsHost)?'block':'none';}
+}
+document.querySelectorAll('.series-btn').forEach(b=>b.addEventListener('click',()=>{
+  const n=Number(b.dataset.n);Audio.uiTick();Haptics.tick();
+  const code=b.closest('#tv-series-row')?tvRoomCode:roomCode;
+  if(code&&window.CloudRoom){applySeriesUI(n);window.CloudRoom.roomSetSeries(code,n);}
+}));
 function openWaitingRoom(){
   showScreen('screen-waiting');
   document.getElementById('waiting-title').textContent=roomIsHost?'YOUR TABLE':'WAITING ROOM';
@@ -1534,11 +1632,20 @@ function openWaitingRoom(){
 }
 function onRoomUpdate(room){
   if(!room){if(roomUnsub){roomUnsub();roomUnsub=null;}showToast('Room closed',3000);resetRoomState();clearSession();showScreen('screen-name');return;}
+  roomMeta={...bzSeries(room),status:room.status};
+  applySeriesUI(roomMeta.len);
+  // ── BETWEEN GAMES (series): everyone sees the standings and waits for the host to start the next game ──
+  if(room.status==='between'){
+    setTimeout(()=>{if(roomPrevStatus!=='between')return;showEnd(rankPlayers(room));},2500);
+    roomPrevStatus='between';
+    return;
+  }
   // ── DONE: permanent end-game screen replaces ephemeral toast ──
   if(room.status==='done'){
     // Keep roomUnsub alive so restart events (status:'playing') are received
     // 2500ms — gives Firebase time to sync all final scores before we read them
     setTimeout(()=>{
+      if(roomPrevStatus!=='done')return;
       // Show the permanent end-game lobby screen with leaderboard
       showEnd(rankPlayers(room));
       // Unified Grand Finale — fires on all phones simultaneously
@@ -1570,7 +1677,7 @@ function onRoomUpdate(room){
     banner.classList.add('visible');
     const activeName=(room.activePid&&players[room.activePid]?.name)||'?';
     const myTurn=isMyTurn();
-    document.getElementById('mp-banner-text').textContent=myTurn?'🎲 YOUR TURN':'📺 '+activeName+' is rolling…';
+    document.getElementById('mp-banner-text').textContent=(myTurn?'🎲 YOUR TURN':'📺 '+activeName+' is rolling…')+(roomMeta.len>1?' · Game '+roomMeta.game+' of '+roomMeta.len:'');
     // Toast notification on turn change
     if(myTurn&&room.activePid===roomPlayerId){showToast('🎲 Your Turn!',2200);}
     else if(room.activePid&&room.activePid!==roomPlayerId){showToast(activeName+' is rolling…',1800);}
@@ -1591,6 +1698,11 @@ function onRoomUpdate(room){
   // turns yet — silently wiping that finished player's local scores/turn count back
   // to a fresh game, which then got pushed to Firebase on their next action,
   // corrupting their already-correct saved results.
+  // Next game of a series: host pressed START GAME n+1 -> everyone gets a fresh scorecard.
+  if(roomPrevStatus==='between'&&room.status==='playing'){
+    const ab1=document.getElementById('btn-again');if(ab1){ab1.textContent='PLAY AGAIN';ab1.disabled=false;ab1.style.opacity='';}
+    roomPrevStatus=room.status;initGame();showToast('Game '+roomMeta.game+' of '+roomMeta.len,2400);return;
+  }
   if(roomPrevStatus==='done'&&room.status==='playing'&&document.getElementById('screen-end')?.classList.contains('active')){
     // Reset btn-again for next game end
     const ab=document.getElementById('btn-again');if(ab){ab.textContent='PLAY AGAIN';ab.disabled=false;ab.style.opacity='';}
@@ -1637,7 +1749,7 @@ function closeJumbotron(){
     clearSession();
     document.getElementById('btn-create-room').style.display='block';
     document.getElementById('create-qr-wrap').style.display='none';
-    document.getElementById('btn-tv-host-start').style.display='none';
+    document.getElementById('btn-tv-host-start').style.display='none';document.getElementById('tv-series-row').style.display='none';
     document.getElementById('btn-tv-host-close').style.display='none';
     document.getElementById('tv-host-player-list').innerHTML='';
   }
@@ -1668,40 +1780,40 @@ function jmbOnRoomUpdate(room){
   function safeName(pid,p){return(p&&p.name&&p.name.trim())||'Player';}
   // Stats
   document.getElementById('jmb-stat-players').textContent=entries.length;
-  document.getElementById('jmb-stat-status').textContent=room.status==='waiting'?'Lobby':room.status==='playing'?'🔴 LIVE':'Finished';
+  document.getElementById('jmb-stat-status').textContent=room.status==='waiting'?'Lobby':room.status==='playing'?'🔴 LIVE':room.status==='between'?'Between games':'Finished';
+  const jser=bzSeries(room);
+  document.getElementById('jmb-lbl-game').textContent=jser.len>1?'Game '+jser.game+' of '+jser.len+' · ':'';
   const rn=room.roundNum||'—';
   document.getElementById('jmb-stat-round').textContent=rn;
   document.getElementById('jmb-stat-round-footer').textContent=rn;
   document.getElementById('jmb-stat-active').textContent=room.activePid?safeName(room.activePid,players[room.activePid]):'—';
-  const topScore=Math.max(0,...entries.map(([,p])=>jmbRunScore(p)));
+  const topScore=Math.max(0,...entries.map(([,p])=>jser.len>1?bzSeriesTotal(p,room):jmbRunScore(p)));
   document.getElementById('jmb-stat-top').textContent=topScore>0?topScore:'—';
   // Left standings
-  jmbRenderStandings(entries,room.host,room.activePid,safeName);
+  jmbRenderStandings(entries,room.host,room.activePid,safeName,room);
   // Right spotlight
   const activePid=room.activePid||null;
   const activePlayer=(activePid&&players[activePid])||null;
   jmbRenderSpotlight(activePid,activePlayer,safeName);
   if(room.status==='waiting'){jmbSetState('waiting');return;}
-  if(room.status==='done'){
-    if(jmbPrevStatus!=='done'){Audio.cinematicSwell();triggerJumbotronVictory();}
-    jmbSetState('done');
-    const ranked=[...entries].sort((a,b)=>jmbRunScore(b[1])-jmbRunScore(a[1]));
-    const lines=ranked.map(([pid,p],i)=>{const medals=['🥇','🥈','🥉'];return`${medals[i]||`${i+1}.`} ${safeName(pid,p)}: ${jmbRunScore(p)} pts`;});
-    document.getElementById('jmb-winner-text').innerHTML=lines.join('<br>');
-    const doneBtns=document.getElementById('jmb-done-btns');if(doneBtns)doneBtns.style.display=tvRoomCode?'flex':'none';
-    if(tvRoomCode&&!tvAgainTimer&&!tvAgainBusy)tvAgainTimer=setTimeout(tvPlayAgain,45000);
+  if(room.status==='between'||room.status==='done'){
+    const isFinal=room.status==='done';
+    if(isFinal&&jmbPrevStatus!=='done'){Audio.cinematicSwell();setTimeout(()=>Audio.victoryFanfare(),700);triggerJumbotronVictory();}
+    jmbShowCard(room,entries,safeName,isFinal);
+    if(isFinal&&tvRoomCode&&!tvAgainTimer&&!tvAgainBusy)tvAgainTimer=setTimeout(tvPlayAgain,45000);
     jmbPrevStatus=room.status;
     return;
   }
+  jmbHideCard();
   // Restart: if we were done and now playing again, clear the final scoreboard
-  if(jmbPrevStatus==='done'&&room.status==='playing'){
+  if((jmbPrevStatus==='done'||jmbPrevStatus==='between')&&room.status==='playing'){
     document.getElementById('jmb-winner-text').innerHTML='';
     jmbPrevRollTs=null;jmbPrevActivePid=null;
   }
   jmbSetState('playing');
   // Fix 2: active name always uses safeName so '?' never appears
   document.getElementById('jmb-active-name').textContent=activePid?safeName(activePid,activePlayer):'—';
-  document.getElementById('jmb-active-meta').textContent=`Round ${room.roundNum||1} of 12 · ${entries.length} player${entries.length!==1?'s':''}`;
+  document.getElementById('jmb-active-meta').textContent=(jser.len>1?`Game ${jser.game} of ${jser.len} · `:'')+`Round ${room.roundNum||1} of 12 · ${entries.length} player${entries.length!==1?'s':''}`;
   jmbRenderDice(room.diceState||null);
   const ds=room.diceState;
   document.getElementById('jmb-roll-status').textContent=ds?(ds.rollsLeft===0?'Choosing category…':`${ds.rollsLeft} roll${ds.rollsLeft!==1?'s':''} left`):'Waiting for roll…';
@@ -1814,6 +1926,43 @@ function triggerPhoneVictory(){
 }
 
 // Pure running total — never touches finalScore
+function jmbHideCard(){const ov=document.getElementById('jmb-ov');if(ov){ov.classList.remove('on','end');}}
+function jmbShowCard(room,entries,safeName,isFinal){
+  const ov=document.getElementById('jmb-ov'),card=document.getElementById('jmb-card');if(!ov||!card)return;
+  const ser=bzSeries(room);
+  const rows=entries.map(([pid,p])=>({name:safeName(pid,p),tot:bzSeriesTotal(p,room),games:bzGameList(p,room)})).sort((a,b)=>b.tot-a.tot);
+  card.innerHTML='';
+  const h=document.createElement('h1');
+  if(isFinal){const top=rows.length?rows[0].tot:0;const win=rows.filter(r=>r.tot===top).map(r=>r.name);h.textContent=(win.join(' & ')||'—')+(win.length>1?' win!':' wins!');}
+  else h.textContent='Game '+ser.game+' of '+ser.len+' done';
+  card.appendChild(h);
+  if(ser.len>1){const sub=document.createElement('div');sub.className='jmb-csub';sub.textContent=isFinal?('SERIES OF '+ser.len+' GAMES'):'SERIES STANDINGS';card.appendChild(sub);}
+  rows.forEach((r,i)=>{
+    const row=document.createElement('div');row.className='jmb-crow';
+    const n=document.createElement('span');n.className='n';n.textContent=(i+1)+'. '+r.name;
+    row.appendChild(n);
+    if(ser.len>1){const g=document.createElement('span');g.className='g';g.textContent=r.games.map((v,k)=>'G'+(k+1)+' '+v).join(' · ');row.appendChild(g);}
+    const t=document.createElement('span');t.className='t';t.textContent=r.tot;row.appendChild(t);
+    card.appendChild(row);
+  });
+  if(isFinal){
+    const btns=document.createElement('div');btns.className='jmb-cbtns';
+    if(tvRoomCode){
+      const a=document.createElement('button');a.className='btn-primary';a.textContent='🎲 PLAY AGAIN';a.onclick=()=>tvPlayAgain();btns.appendChild(a);
+      const c=document.createElement('button');c.className='btn-secondary';c.textContent='✕ CLOSE ROOM';c.onclick=()=>closeJumbotron();btns.appendChild(c);
+    }else{
+      const c=document.createElement('button');c.className='btn-secondary';c.textContent='✕ EXIT';c.onclick=()=>closeJumbotron();btns.appendChild(c);
+    }
+    card.appendChild(btns);
+  }else if(tvRoomCode){
+    const btns=document.createElement('div');btns.className='jmb-cbtns';
+    const a=document.createElement('button');a.className='btn-primary';a.textContent='▶ START GAME '+(ser.game+1);a.onclick=()=>tvNextGame();btns.appendChild(a);
+    card.appendChild(btns);
+  }else{
+    const w=document.createElement('div');w.className='jmb-cwait';w.textContent='Waiting for the host to start game '+(ser.game+1)+'…';card.appendChild(w);
+  }
+  ov.classList.add('on');ov.classList.toggle('end',isFinal);
+}
 function jmbRunScore(p){
   const cs=(p&&p.scores&&typeof p.scores==='object')?p.scores:{};
   const upperIds=['ones','twos','threes','fours','fives','sixes'];
@@ -1829,14 +1978,16 @@ function jmbRenderDice(ds){
   const vals=ds?.dice||[0,0,0,0,0];const helds=ds?.held||[false,false,false,false,false];
   vals.forEach((v,i)=>{const d=document.createElement('div');d.className='jc-die'+(helds[i]?' jc-held':'');if(v>0)d.appendChild(makeSVG(v,48));row.appendChild(d);});
 }
-function jmbRenderStandings(entries,hostId,activePid,safeName){
+function jmbRenderStandings(entries,hostId,activePid,safeName,room){
   safeName=safeName||(function(pid,p){return(p&&p.name&&p.name.trim())||'Player';});
   const el=document.getElementById('jmb-standings');el.innerHTML='';
   const ALL=['ones','twos','threes','fours','fives','sixes','threeKind','fourKind','fullHouse','smStraight','lgStraight','chance'];
   function isFinished(p){const cs=p.scores||{};return ALL.every(id=>cs[id]!==undefined);}
-  const sorted=[...entries].sort((a,b)=>{const af=isFinished(a[1]),bf=isFinished(b[1]);if(af!==bf)return af?-1:1;return jmbRunScore(b[1])-jmbRunScore(a[1]);});
+  const multi=!!room&&bzSeries(room).len>1;
+  const shown=p=>multi?bzSeriesTotal(p,room):jmbRunScore(p);
+  const sorted=[...entries].sort((a,b)=>{if(multi)return shown(b[1])-shown(a[1]);const af=isFinished(a[1]),bf=isFinished(b[1]);if(af!==bf)return af?-1:1;return jmbRunScore(b[1])-jmbRunScore(a[1]);});
   sorted.forEach(([pid,p],i)=>{
-    const finished=isFinished(p),score=jmbRunScore(p);
+    const finished=isFinished(p),score=shown(p);
     const div=document.createElement('div');div.className='j-standing'+(pid===activePid?' s-active':'')+(finished?' s-done':'');
     const badge=document.createElement('div');badge.className='j-rank'+(i===0?' gold':i===1?' silver':i===2?' bronze':'');badge.textContent=i===0?'🥇':i===1?'🥈':i===2?'🥉':`${i+1}`;
     const info=document.createElement('div');info.className='j-sinfo';
@@ -1970,7 +2121,8 @@ document.getElementById('btn-roll').addEventListener('click',doRoll);
 document.getElementById('btn-again').addEventListener('click',async()=>{
   Audio.uiTick();Haptics.tick();
   if(roomCode&&roomIsHost&&window.CloudRoom){
-    await window.CloudRoom.roomRestart(roomCode);
+    if(roomMeta.status==='between')await window.CloudRoom.roomNextGame(roomCode);
+    else await window.CloudRoom.roomRestart(roomCode);
     // initGame will be triggered by onRoomUpdate seeing status:'playing'
   } else if(!roomCode){
     showCredits(()=>showScreen('screen-name'));
