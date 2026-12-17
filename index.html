@@ -677,6 +677,13 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
 .series-btn{min-width:46px;padding:7px 14px;border-radius:10px;border:1.5px solid rgba(245,216,120,.5);background:transparent;color:var(--text2);font-family:'Nunito',sans-serif;font-weight:800;font-size:15px;cursor:pointer;}
 .series-btn.on{background:linear-gradient(160deg,var(--gold3),var(--gold));color:#1a1000;border-color:var(--gold2);}
 #wr-series-row{margin-bottom:16px;}
+/* Short screens (TV browsers): compact lobby so START GAME and CANCEL ROOM stay visible */
+@media (min-width:700px) and (max-height:540px){
+  .lobby-illustration .logo-svg-container svg{width:150px;height:96px;}
+  .lobby-illustration{gap:6px;}
+  .qr-wrap img{width:88px;height:88px;}
+  .series-row{margin-bottom:6px;}
+}
 .series-note{font-size:12px;color:var(--text2);text-align:center;letter-spacing:1px;margin:6px 0 2px;}
 #jmb-ov{display:none;position:absolute;inset:0;z-index:60;align-items:center;justify-content:center;background:rgba(4,12,40,.62);}
 #jmb-ov.on{display:flex;}
@@ -780,7 +787,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
       <button class="lobby-back" id="btn-solo-back">← BACK</button>
     </div>
   </div>
-  <div class="version-tag">v 6.41 Cobalt · Game series</div>
+  <div class="version-tag">v 6.42 Cobalt · Compact TV lobby</div>
 </div>
 
 <!-- JUMBOTRON v6.3 — Room code in header left, BAZINCO! centred, two-col spotlight -->
