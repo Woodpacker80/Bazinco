@@ -790,7 +790,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
       <button class="lobby-back" id="btn-solo-back">← BACK</button>
     </div>
   </div>
-  <div class="version-tag">v 6.48 Cobalt · Round labels, early finishers</div>
+  <div class="version-tag">v 6.49 Cobalt · Banner reset per game</div>
 </div>
 
 <!-- JUMBOTRON v6.3 — Room code in header left, BAZINCO! centred, two-col spotlight -->
@@ -1670,6 +1670,7 @@ function openWaitingRoom(){
 function onRoomUpdate(room){
   if(!room){if(roomUnsub){roomUnsub();roomUnsub=null;}showToast('Room closed',3000);resetRoomState();clearSession();showScreen('screen-name');return;}
   roomMeta={...bzSeries(room),status:room.status};
+  roomRound=room.roundNum||1;roomActiveName=(room.activePid&&(room.players||{})[room.activePid]&&room.players[room.activePid].name)||'?';
   applySeriesUI(roomMeta.len);
   // ── BETWEEN GAMES (series): everyone sees the standings and waits for the host to start the next game ──
   if(room.status==='between'){
@@ -2098,7 +2099,7 @@ function initGame(){
   clearTrayDice();const bar=document.getElementById('sticky-dice-bar');bar.innerHTML='';bar.classList.remove('visible');
   document.getElementById('mp-banner').classList.toggle('visible',!!roomCode);
   const crBtn=document.getElementById('dd-closeroom');if(crBtn)crBtn.style.display=(roomCode&&roomIsHost)?'flex':'none';
-  renderDiceRow();renderRollUI();renderSheet();showScreen('screen-game');document.getElementById('screen-game').scrollTo({top:0,behavior:'instant'});
+  renderDiceRow();renderRollUI();renderSheet();if(roomCode)renderMpBanner();showScreen('screen-game');document.getElementById('screen-game').scrollTo({top:0,behavior:'instant'});
   requestWakeLock();
 }
 function showScreen(id){document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));document.getElementById(id).classList.add('active');}
