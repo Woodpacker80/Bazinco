@@ -246,7 +246,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
 .dropdown-item:last-child{border-bottom:none;}
 .dropdown-item:active{background:var(--surface);}
 .dropdown-item .item-icon{margin-right:10px;font-size:15px;}
-.mp-banner{background:rgba(201,151,42,0.1);border:1px solid rgba(201,151,42,0.25);border-radius:8px;margin:8px 14px 0;padding:8px 14px;display:none;align-items:center;gap:8px;font-size:12px;color:var(--gold2);letter-spacing:1px;}
+.mp-banner{background:rgba(201,151,42,0.1);border:1px solid rgba(201,151,42,0.25);border-radius:8px;margin:8px 14px 0;padding:8px 12px;display:none;align-items:center;gap:8px;font-size:12px;color:var(--gold2);letter-spacing:.3px;}
 .mp-banner.visible{display:flex;}
 .mp-dot{width:7px;height:7px;border-radius:50%;background:var(--gold2);animation:pulse 1.5s ease-in-out infinite;}
 @keyframes pulse{0%,100%{opacity:1;}50%{opacity:0.3;}}
@@ -790,7 +790,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
       <button class="lobby-back" id="btn-solo-back">← BACK</button>
     </div>
   </div>
-  <div class="version-tag">v 6.46 Cobalt · Games row nudged right</div>
+  <div class="version-tag">v 6.48 Cobalt · Round labels, early finishers</div>
 </div>
 
 <!-- JUMBOTRON v6.3 — Room code in header left, BAZINCO! centred, two-col spotlight -->
@@ -809,7 +809,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
   </div>
   <!-- Left column: Standings only -->
   <div class="jl">
-    <div class="jl-section-label">🏆 Live Standings<br><span id="jmb-lbl-game"></span>Round <span id="jmb-stat-round">—</span></div>
+    <div class="jl-section-label">🏆 Live Standings<span id="jmb-stat-round" style="display:none"></span></div>
     <div class="jl-standings" id="jmb-standings"></div>
   </div>
   <!-- Center: Dice Arena -->
@@ -895,7 +895,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
 <div id="screen-game" class="screen">
   <div class="game-header">
     <div class="hdr-left"><div class="hdr-player" id="hdr-player">—</div><div class="hdr-score" id="hdr-score">0</div></div>
-    <div class="hdr-turn" id="hdr-turn">Turn 1 of 12</div>
+    <div class="hdr-turn" id="hdr-turn">Round 1 of 12</div>
     <div style="position:relative">
       <button class="btn-menu" id="btn-menu" aria-label="Menu"><span></span><span></span><span></span></button>
       <div class="dropdown" id="dropdown-menu">
@@ -957,6 +957,7 @@ body::before{content:'';position:fixed;inset:0;background-image:repeating-linear
       <div class="rules-row"><div class="rules-row-name">2. Players Join</div><div class="rules-row-desc">Each other player taps <strong>Multiplayer</strong>, enters the room code and their name, and joins the lobby.</div></div>
       <div class="rules-row"><div class="rules-row-name">3. Add the Jumbotron</div><div class="rules-row-desc">On a Smart TV or tablet, tap <strong>TV View — Jumbotron</strong> and enter the same room code. It will show live dice, scores, and standings for the whole room.</div></div>
       <div class="rules-row"><div class="rules-row-name">4. Host Starts</div><div class="rules-row-desc">Once everyone is in the lobby, the host taps <strong>Start Game</strong>. All devices lock in at the same moment — game on!</div></div>
+      <div class="rules-row"><div class="rules-row-name">5. Game Series</div><div class="rules-row-desc">Before pressing <strong>Start Game</strong>, the host chooses <strong>1, 3 or 6 games</strong>. After each game the standings are shown and the host starts the next one. Scores of all games add up: the highest series total wins.</div></div>
     </div>
     <div class="rules-section-title">Go Dice Game (Table Mode)</div>
     <div class="rules-card">
@@ -1122,14 +1123,24 @@ function makeSVG(val,size){
 }
 
 function isMyTurn(){return !roomCode||(roomActivePid===roomPlayerId);}
+// True once all 12 clickable categories are filled
+function iAmDone(){return [...UPPER,...LOWER].filter(c=>!c.isBaz).every(c=>scores[c.id]!==undefined);}
+// Multiplayer banner: whose turn it is + the shared round. A player who finished early stays on the game screen and sees "YOU'RE DONE".
+let roomRound=1,roomActiveName='?';
+function renderMpBanner(){
+  const t=document.getElementById('mp-banner-text');if(!t)return;
+  const r=' · Round '+Math.min(12,Math.max(1,roomRound))+' of 12';
+  t.textContent=iAmDone()?('✅ YOU\'RE DONE · '+roomActiveName+' is rolling…'+r):(isMyTurn()?'🎲 YOUR TURN'+r:'📺 '+roomActiveName+' is rolling…'+r);
+}
 
 function renderRollUI(){
   document.getElementById('hdr-player').textContent=playerName;
   document.getElementById('hdr-score').textContent=grandTotal();
-  document.getElementById('hdr-turn').textContent=`Turn ${turnNum} of 12`;
+  document.getElementById('hdr-turn').textContent=roomCode?`Game ${roomMeta.game} of ${roomMeta.len}`:`Round ${Math.min(turnNum,12)} of 12`;
   const btn=document.getElementById('btn-roll'),myTurn=isMyTurn();
-  btn.disabled=rollsLeft<=0||animating||!myTurn;
-  btn.textContent=myTurn?'ROLL':'Waiting…';
+  const fin=!!roomCode&&iAmDone();
+  btn.disabled=rollsLeft<=0||animating||!myTurn||fin;
+  btn.textContent=fin?'FINISHED':(myTurn?'ROLL':'Waiting…');
   const pips=document.getElementById('rolls-pips');pips.innerHTML='';
   for(let i=0;i<3;i++){const p=document.createElement('div');p.className='pip'+(i>=rollsLeft?' used':'');pips.appendChild(p);}
   document.getElementById('rolls-text').textContent=rollsLeft===0?'No rolls left':`${rollsLeft} roll${rollsLeft!==1?'s':''} left`;
@@ -1248,10 +1259,25 @@ function selectCat(id){
   // in the "not done yet" branch, meaning a player's own last pick was never saved here
   // at all, relying entirely on showEnd()'s delayed (400ms+800ms) fallback save instead.
   if(roomCode&&roomPlayerId&&window.CloudRoom)window.CloudRoom.roomBankScore(roomCode,roomPlayerId,{...scores,bazinco_pts:bazPts},roomMeta.game);
-  if(done){setTimeout(showEnd,400);}
+  if(done&&roomCode){finishEarlyMP();}
+  else if(done){setTimeout(showEnd,400);}
   else{document.getElementById('screen-game').scrollTo({top:0,behavior:'smooth'});}
 }
 
+// Multiplayer: this player has filled all 12 categories. Save the result now, but stay on the game screen
+// (read-only scorecard + live banner); the results screen appears when the game / series ends.
+function finishEarlyMP(){
+  renderRollUI();renderMpBanner();
+  if(hasSavedScore)return;
+  hasSavedScore=true;
+  const final=grandTotal();
+  sbAddScore(playerName,final);
+  if(roomPlayerId&&window.CloudRoom){
+    const gn=roomMeta.game;
+    setTimeout(()=>window.CloudRoom.roomSaveFinalScore(roomCode,roomPlayerId,final,{...scores,bazinco_pts:bazPts},gn),400);
+  }
+  showToast("You're done! Watch the others finish.",2600);
+}
 // showEnd(ranked) — ranked is optional array [{name, score, isMe}] from onRoomUpdate
 // In solo play, ranked is omitted and the leaderboard shows only this player.
 function showEnd(ranked){
@@ -1437,6 +1463,7 @@ async function tryResumeSession(){
       scores={...saved};delete scores.bazinco_pts;
       bazPts=Number(saved.bazinco_pts||0);
       bazCount=bazPts>=BazRules.BAZ_PTS?Math.round(bazPts/BazRules.BAZ_PTS):0;
+      if(iAmDone())hasSavedScore=true;
       renderSheet();
       const ds=room.diceState;
       if(ds&&ds.pid===roomPlayerId&&Array.isArray(ds.dice)){
@@ -1687,10 +1714,13 @@ function onRoomUpdate(room){
     banner.classList.add('visible');
     const activeName=(room.activePid&&players[room.activePid]?.name)||'?';
     const myTurn=isMyTurn();
-    document.getElementById('mp-banner-text').textContent=(myTurn?'🎲 YOUR TURN':'📺 '+activeName+' is rolling…')+(roomMeta.len>1?' · Game '+roomMeta.game+' of '+roomMeta.len:'');
-    // Toast notification on turn change
-    if(myTurn&&room.activePid===roomPlayerId){showToast('🎲 Your Turn!',2200);}
-    else if(room.activePid&&room.activePid!==roomPlayerId){showToast(activeName+' is rolling…',1800);}
+    roomRound=room.roundNum||1;roomActiveName=activeName;
+    renderMpBanner();
+    // Toast notification on turn change (not for a player who is already done)
+    if(!iAmDone()){
+      if(myTurn&&room.activePid===roomPlayerId){showToast('🎲 Your Turn!',2200);}
+      else if(room.activePid&&room.activePid!==roomPlayerId){showToast(activeName+' is rolling…',1800);}
+    }
     renderRollUI();
   }
   if(room.status==='playing'&&document.getElementById('screen-waiting')?.classList.contains('active')){roomPrevStatus=room.status;initGame();return;}
@@ -1792,7 +1822,6 @@ function jmbOnRoomUpdate(room){
   document.getElementById('jmb-stat-players').textContent=entries.length;
   document.getElementById('jmb-stat-status').textContent=room.status==='waiting'?'Lobby':room.status==='playing'?'🔴 LIVE':room.status==='between'?'Between games':'Finished';
   const jser=bzSeries(room);
-  document.getElementById('jmb-lbl-game').textContent=jser.len>1?'Game '+jser.game+' of '+jser.len+' · ':'';
   const rn=room.roundNum||'—';
   document.getElementById('jmb-stat-round').textContent=rn;
   document.getElementById('jmb-stat-round-footer').textContent=rn;
